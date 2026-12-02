@@ -1,0 +1,113 @@
+name: Snyk IaC PR check
+
+# Scans the infrastructure-as-code a pull request changes with the Snyk CLI.
+#
+# Two things show up on the pull request:
+#   "Snyk IaC (required check)"  this job, the pass/fail gate. Require this one.
+#   "Snyk IaC findings"          a check run with a summary and inline annotations.
+# A sticky comment is also kept up to date.
+#
+# Setup and settings: .github/snyk-iac-pr-check.md
+
+on:
+  # pull_request, not pull_request_target. The target event runs with secrets
+  # and a write token while reading code from the pull request.
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snyk-iac-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  snyk-iac:
+    # Keep this name stable. It is what a ruleset requires.
+    name: Snyk IaC (required check)
+    # Pull requests from forks get no secrets and a read-only token, so they
+    # cannot be scanned. GitHub reports a skipped job as passing.
+    # Compare repo names, not head.repo.fork: that flag is also true for
+    # same-repo pull requests when this repository is itself a fork.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+    env:
+      IAC_ROOTS: ${{ vars.SNYK_IAC_ROOTS || 'terraform cloudformation k8s' }}
+      SNYK_CLI_VERSION: ${{ vars.SNYK_CLI_VERSION || '1.1308.1' }}
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # No IaC changed means no token is needed and the job passes.
+      - name: Find changed IaC
+        id: targets
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/snyk-iac/find-targets.sh
+
+      - name: Install the Snyk CLI
+        if: steps.targets.outputs.count != '0'
+        run: npm install --global --no-audit --no-fund "snyk@${SNYK_CLI_VERSION}"
+
+      # Snyk exits 1 when it finds issues. That is not a failure here, so the
+      # exit code is recorded and report.sh decides what it means.
+      - name: Scan with snyk iac test
+        id: scan
+        if: steps.targets.outputs.count != '0'
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+          SNYK_ORG: ${{ vars.SNYK_ORG }}
+        run: |
+          if [ -z "$SNYK_TOKEN" ]; then
+            echo "::error title=Snyk IaC::The SNYK_TOKEN secret is not set. See .github/snyk-iac-pr-check.md."
+            exit 1
+          fi
+
+          mapfile -t targets < snyk-iac-out/targets.txt
+          args=(--json-file-output=snyk-iac-out/results.json)
+          if [ -n "$SNYK_ORG" ]; then
+            args+=("--org=$SNYK_ORG")
+          fi
+
+          set +e
+          snyk iac test "${targets[@]}" "${args[@]}" \
+            > snyk-iac-out/snyk.stdout 2> snyk-iac-out/snyk.stderr
+          code=$?
+          set -e
+
+          echo "snyk iac test exited with $code"
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+
+      - name: Report and gate
+        if: ${{ always() && steps.targets.outcome == 'success' && steps.targets.outputs.count != '0' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCAN_EXIT: ${{ steps.scan.outputs.exit_code }}
+          SEVERITY_THRESHOLD: ${{ vars.SNYK_IAC_SEVERITY_THRESHOLD || 'high' }}
+          BLOCKING: ${{ vars.SNYK_IAC_BLOCKING || 'true' }}
+          SCOPE: ${{ vars.SNYK_IAC_SCOPE || 'changed-files' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash .github/scripts/snyk-iac/report.sh
+
+      - name: Keep the raw results
+        if: ${{ always() && steps.targets.outcome == 'success' && steps.targets.outputs.count != '0' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snyk-iac-results
+          path: snyk-iac-out/
+          retention-days: 14
+          if-no-files-found: ignore
