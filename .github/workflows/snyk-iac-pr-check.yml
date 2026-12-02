@@ -28,7 +28,9 @@ jobs:
     name: Snyk IaC (required check)
     # Pull requests from forks get no secrets and a read-only token, so they
     # cannot be scanned. GitHub reports a skipped job as passing.
-    if: github.event.pull_request.head.repo.fork == false
+    # Compare repo names, not head.repo.fork: that flag is also true for
+    # same-repo pull requests when this repository is itself a fork.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
